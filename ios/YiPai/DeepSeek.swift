@@ -49,6 +49,36 @@ enum DeepSeek {
         return (0..<lines.count).map { i in i < arr.count ? arr[i] as? String : nil }
     }
 
+    private static let brollPrompt = """
+    你是中文短视频的剪辑助手。输入 JSON：sentences 是口播按句排列（下标从 0 开始，空字符串表示该句无内容），captions 是若干配图素材的说明（下标从 0 开始）。
+    请为每个素材挑一句最贴合其说明的句子，画面会在这句话期间换成该素材。
+    规则：
+    1. 每个素材最多用一次；不同素材选不同的句子；实在没有相关句子的素材不要选。
+    2. 不要选第一句（开头要露脸）。
+    3. 尽量让素材均匀分布在整段口播里。
+    只输出 JSON：{"inserts":[{"caption":0,"sentence":5}]}
+    """
+
+    /// AI 配图：返回 (素材下标, 句子下标)
+    static func matchBroll(_ cfg: LlmConfig, captions: [String], sentences: [String]) async throws -> [(Int, Int)] {
+        let input: [String: Any] = ["sentences": sentences, "captions": captions]
+        let userContent = String(data: try JSONSerialization.data(withJSONObject: input), encoding: .utf8) ?? "{}"
+        let json = try await call(cfg, system: brollPrompt, user: userContent, maxTokens: 1000)
+        let arr = json["inserts"] as? [[String: Any]] ?? []
+        var usedCaptions = Set<Int>()
+        var usedSentences = Set<Int>()
+        var out: [(Int, Int)] = []
+        for entry in arr {
+            guard let c = (entry["caption"] as? NSNumber)?.intValue,
+                  let line = (entry["sentence"] as? NSNumber)?.intValue,
+                  !usedCaptions.contains(c), !usedSentences.contains(line) else { continue }
+            usedCaptions.insert(c)
+            usedSentences.insert(line)
+            out.append((c, line))
+        }
+        return out
+    }
+
     /// 概要和关键字
     static func summarize(_ cfg: LlmConfig, text: String) async throws -> SummaryResponse {
         let json = try await call(cfg, system: summaryPrompt, user: text, maxTokens: 500)

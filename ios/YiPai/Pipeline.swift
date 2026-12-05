@@ -27,19 +27,74 @@ enum Pipeline {
         settings: EditSettings,
         llm: LlmConfig,
         script: String,
+        broll: BrollInput,
         progress: @escaping (String, Float) -> Void
     ) async throws -> PipelineResult {
         let asset = AVURLAsset(url: input)
         let duration = try await asset.load(.duration).seconds
 
-        progress("提取声音", 0)
-        let pcm = try await AudioDecoder.decode(asset: asset)
+        // 按过插图按钮就按按钮来；否则（开了 AI 配图、有写说明的素材、配了大模型）让 AI 决定
+        let useAI = broll.marks.isEmpty && broll.auto && llm.enabled && broll.items.contains { !$0.caption.isBlank }
+        let brollKey = useAI ? broll.items.map { "\($0.id)=\($0.caption)" }.joined(separator: ",") : ""
+        let key = cacheKey(input: input, settings: settings, llm: llm, script: script + "\u{2}" + brollKey)
+        let edit: EditCache
+        if let key, let cached = loadCache(), cached.key == key {
+            // 上次已经识别、纠错完，只是生成视频时被打断：直接重新生成
+            edit = cached
+        } else {
+            var fresh = try await analyze(input: input, duration: duration, settings: settings, llm: llm, script: script,
+                                          brollItems: useAI ? broll.items : [], progress: progress)
+            if let key {
+                fresh.key = key
+                saveCache(fresh)
+            }
+            edit = fresh
+        }
+        try Task.checkCancellation()
+        let plan = edit.plan
+        let marks = useAI ? edit.aiMarks : broll.marks
+        let inserts = renderInserts(marks, items: broll.items, plan: plan)
+        var note = edit.note
+        if !broll.marks.isEmpty {
+            note += (note.isEmpty ? "" : "\n") + "配图：按插图按钮插入 \(inserts.count) 处"
+        } else if useAI {
+            note += (note.isEmpty ? "" : "\n") + "配图：AI 插入 \(inserts.count) 处"
+        }
 
-        progress("识别语音（加载模型）", 0.05)
-        let rawUtterances = try await Task.detached(priority: .userInitiated) {
+        progress("生成视频", 0.5)
+        let output = FileManager.default.temporaryDirectory.appendingPathComponent("yipai_output.mp4")
+        try? FileManager.default.removeItem(at: output)
+        try await VideoRenderer.render(input: asset, output: output, plan: plan, title: title, inserts: inserts) { p in
+            progress("生成视频", 0.5 + p * 0.45)
+        }
+
+        progress("保存到相册", 0.97)
+        try await saveToPhotos(output)
+        clearCache()
+        return PipelineResult(fileURL: output, inputDuration: duration, plan: plan,
+                              summary: edit.summary, keywords: edit.keywords, llmNote: note)
+    }
+
+    /// 识别 → 按提词稿校对 → 大模型纠错 → 精剪决策
+    private static func analyze(
+        input: URL,
+        duration: Double,
+        settings: EditSettings,
+        llm: LlmConfig,
+        script: String,
+        brollItems: [BrollItem],
+        progress: @escaping (String, Float) -> Void
+    ) async throws -> EditCache {
+        progress("提取声音", 0)
+        // 解码和识别放在同一个任务里：几十 MB 的声音数据和几百 MB 的识别模型用完就释放，不留到生成视频时
+        let rawUtterances = try await Task.detached(priority: .userInitiated) { () async throws -> [Utterance] in
+            let pcm = try await AudioDecoder.decode(asset: AVURLAsset(url: input), duration: duration)
+            try Task.checkCancellation()
+            progress("识别语音（加载模型）", 0.05)
             let asr = try SpeechRecognizer()
             return asr.recognize(pcm) { p in progress("识别语音", 0.05 + p * 0.4) }
         }.value
+        try Task.checkCancellation()
 
         var utterances = rawUtterances
         var summary = ""
@@ -64,21 +119,104 @@ enum Pipeline {
             keywords = r.keywords
             notes += r.notes
         }
-        let note = notes.joined(separator: "\n")
-
         let plan = CutPlanner.plan(utterances, duration: duration, settings: settings)
 
-        progress("生成视频", 0.5)
-        let output = FileManager.default.temporaryDirectory.appendingPathComponent("yipai_output.mp4")
-        try? FileManager.default.removeItem(at: output)
-        try await VideoRenderer.render(input: asset, output: output, plan: plan, title: title) { p in
-            progress("生成视频", 0.5 + p * 0.45)
+        var aiMarks: [BrollMark] = []
+        if !brollItems.isEmpty && !utterances.isEmpty {
+            progress("AI 配图", 0.48)
+            do {
+                aiMarks = try await matchBroll(llm, items: brollItems, utterances: utterances)
+            } catch {
+                notes.append("AI 配图失败：\(error.localizedDescription)")
+            }
         }
+        return EditCache(key: "", plan: plan, summary: summary, keywords: keywords,
+                         note: notes.joined(separator: "\n"), aiMarks: aiMarks)
+    }
 
-        progress("保存到相册", 0.97)
-        try await saveToPhotos(output)
-        return PipelineResult(fileURL: output, inputDuration: duration, plan: plan,
-                              summary: summary, keywords: keywords, llmNote: note)
+    // MARK: - 配图
+
+    struct BrollInput {
+        var items: [BrollItem]
+        /// 拍摄时按插图按钮记下的（原视频时间）
+        var marks: [BrollMark]
+        /// 没按按钮时让 AI 决定
+        var auto: Bool
+    }
+
+    /// AI 插图最长、最短显示多久（秒，原视频时间）
+    private static let aiMaxSeconds = 8.0
+    private static let aiMinSeconds = 2.0
+
+    /// 让大模型按配图说明挑句子，插图显示整句话的时长
+    private static func matchBroll(_ cfg: LlmConfig, items: [BrollItem], utterances: [Utterance]) async throws -> [BrollMark] {
+        let sentences = utterances.map { $0.tokens.isEmpty ? "" : TranscriptAligner.lineText($0) }
+        let candidates = items.enumerated().filter { !$0.element.caption.isBlank }
+        let picks = try await DeepSeek.matchBroll(cfg, captions: candidates.map { $0.element.caption }, sentences: sentences)
+        var marks: [BrollMark] = []
+        for (c, line) in picks {
+            guard candidates.indices.contains(c), sentences.indices.contains(line), !sentences[line].isEmpty else { continue }
+            let u = utterances[line]
+            let start = u.tokens.first?.start ?? u.start
+            let end = min(max(u.end, start + aiMinSeconds), start + aiMaxSeconds)
+            marks.append(BrollMark(itemID: candidates[c].element.id, start: start, end: end))
+        }
+        return marks.sorted { $0.start < $1.start }
+    }
+
+    /// 原视频时间 → 成品时间；去掉素材已删除的、太短的，互相重叠的让后一个从前一个结束处开始
+    private static func renderInserts(_ marks: [BrollMark], items: [BrollItem], plan: EditPlan) -> [RenderInsert] {
+        let timeline = Timeline(keep: plan.keep, speed: plan.speed)
+        let total = plan.outputDuration
+        var out: [RenderInsert] = []
+        for m in marks.sorted(by: { $0.start < $1.start }) {
+            guard let item = items.first(where: { $0.id == m.itemID }),
+                  FileManager.default.fileExists(atPath: item.url.path) else { continue }
+            let start = max(timeline.map(m.start), out.last?.end ?? 0)
+            let end = min(timeline.map(m.end), total)
+            guard end - start >= 0.3 else { continue }
+            out.append(RenderInsert(url: item.url, isVideo: item.isVideo, start: start, end: end))
+        }
+        return out
+    }
+
+    // MARK: - 剪辑结果缓存：生成视频被打断（切后台、被系统关掉）后重试，不用重新识别、重新调大模型
+
+    struct EditCache: Codable {
+        var key: String
+        var plan: EditPlan
+        var summary: String
+        var keywords: [String]
+        var note: String
+        /// AI 决定的插图（原视频时间）
+        var aiMarks: [BrollMark] = []
+    }
+
+    private static let cacheURL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("yipai_edit.json")
+
+    /// 同一个录像文件、同样的设置才复用
+    private static func cacheKey(input: URL, settings: EditSettings, llm: LlmConfig, script: String) -> String? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: input.path),
+              let size = attrs[.size] as? NSNumber,
+              let date = attrs[.modificationDate] as? Date,
+              let settingsData = try? JSONEncoder().encode(settings) else { return nil }
+        let parts = [input.lastPathComponent, size.stringValue, String(date.timeIntervalSince1970),
+                     String(decoding: settingsData, as: UTF8.self), llm.enabled ? llm.model : "", script]
+        return parts.joined(separator: "\u{1}")
+    }
+
+    private static func loadCache() -> EditCache? {
+        guard let data = try? Data(contentsOf: cacheURL) else { return nil }
+        return try? JSONDecoder().decode(EditCache.self, from: data)
+    }
+
+    private static func saveCache(_ cache: EditCache) {
+        if let data = try? JSONEncoder().encode(cache) { try? data.write(to: cacheURL, options: .atomic) }
+    }
+
+    static func clearCache() {
+        try? FileManager.default.removeItem(at: cacheURL)
     }
 
     /// 请大模型纠错并生成概要：
@@ -170,9 +308,14 @@ enum Pipeline {
     }
 }
 
+extension String {
+    var isBlank: Bool { trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+}
+
 /// 把视频里的声音解码成 16kHz 单声道 float PCM（由系统完成重采样）
 enum AudioDecoder {
-    static func decode(asset: AVAsset) async throws -> [Float] {
+    /// [duration] 用来预先分配好数组，避免边解码边扩容时内存翻倍
+    static func decode(asset: AVAsset, duration: Double) async throws -> [Float] {
         guard let track = try await asset.loadTracks(withMediaType: .audio).first else { return [] }
         let reader = try AVAssetReader(asset: asset)
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
@@ -188,7 +331,11 @@ enum AudioDecoder {
         guard reader.startReading() else { throw reader.error ?? PipelineError("无法读取音频") }
 
         var samples: [Float] = []
+        if duration.isFinite && duration > 0 {
+            samples.reserveCapacity(Int((duration + 1) * Double(SpeechRecognizer.sampleRate)))
+        }
         while let buffer = output.copyNextSampleBuffer() {
+            if Task.isCancelled { reader.cancelReading(); throw CancellationError() }
             guard let block = CMSampleBufferGetDataBuffer(buffer) else { continue }
             let length = CMBlockBufferGetDataLength(block)
             var chunk = [Float](repeating: 0, count: length / MemoryLayout<Float>.size)

@@ -189,8 +189,19 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
         }
     }
 
+    /// 录像开始的时刻（CACurrentMediaTime），用来把按插图按钮的时刻换算成录像时间
+    private var recordStart: CFTimeInterval?
+
+    /// 当前录到第几秒（比 elapsed 精确，elapsed 只每 0.5 秒刷新）
+    var recordingTime: Double {
+        guard let recordStart else { return elapsed }
+        return CACurrentMediaTime() - recordStart
+    }
+
     func fileOutput(_ output: AVCaptureFileOutput, didStartRecordingTo fileURL: URL, from connections: [AVCaptureConnection]) {
+        let startTime = CACurrentMediaTime()
         DispatchQueue.main.async { [self] in
+            recordStart = startTime
             isRecording = true
             elapsed = 0
             let started = Date()
@@ -211,6 +222,8 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
         DispatchQueue.main.async { [self] in
             timer?.invalidate()
             timer = nil
+            elapsed = recordingTime
+            recordStart = nil
             isRecording = false
             takeLight = false
             updateLight()

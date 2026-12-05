@@ -132,3 +132,8 @@ public struct Timeline {
         return (offsets[idx] + (min(max(t, r.start), r.end) - r.start)) / speed
     }
 }
+
+// 剪辑结果存盘用（中断后重试时跳过识别和大模型）
+extension TimeRange: Codable {}
+extension SubtitleLine: Codable {}
+extension EditPlan: Codable {}

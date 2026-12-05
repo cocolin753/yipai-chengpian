@@ -28,6 +28,7 @@ struct RootView: View {
             case .record: RecordView()
             case .settings: SettingsView()
             case .prompter: PrompterView()
+            case .broll: BrollView()
             case let .processing(stage, progress): ProcessingView(stage: stage, progress: progress)
             case let .done(result): DoneView(result: result)
             case let .failed(message, input): FailedView(message: message, input: input)
@@ -134,6 +135,8 @@ struct RecordView: View {
             let audio = await AVCaptureDevice.requestAccess(for: .audio)
             denied = !(video && audio)
             camera.onFinished = { url, ok in
+                // 录制结束时还按着插图按钮：插到结尾
+                model.brollReleased(at: camera.elapsed)
                 if !ok {
                     model.toast = "录制失败"
                 } else if camera.elapsed < 1.5 {
@@ -183,6 +186,21 @@ struct RecordView: View {
                     Button("文件图") { showFileImporter = true }
                 }
                 .font(.callout)
+                Button { model.screen = .broll } label: {
+                    HStack {
+                        Image(systemName: "photo.on.rectangle")
+                        Text(model.brollItems.isEmpty ? "配图：未添加（拍摄时可按顺序插入图片/视频）"
+                             : "配图：\(model.brollItems.count) 个，拍摄时按住「插图」插入")
+                        Spacer()
+                        Text("管理").foregroundStyle(.secondary)
+                    }
+                    .font(.footnote)
+                }
+            } else if !model.brollItems.isEmpty {
+                // 插图大按钮放在取景框下方，不挡提词器和字幕
+                BrollButton(next: model.nextBrollItem, index: model.nextBrollIndex, total: model.brollItems.count,
+                            onPress: { model.brollPressed(at: camera.recordingTime) },
+                            onRelease: { model.brollReleased(at: camera.recordingTime) })
             }
             HStack {
                 Button("设置") { model.screen = .settings }
@@ -192,7 +210,12 @@ struct RecordView: View {
                     .frame(maxWidth: .infinity)
                     .disabled(camera.isRecording)
                 RecordButton(isRecording: camera.isRecording) {
-                    if camera.isRecording { camera.stopRecording() } else { camera.startRecording(to: model.recordingURL) }
+                    if camera.isRecording {
+                        camera.stopRecording()
+                    } else {
+                        model.recordingStarted()
+                        camera.startRecording(to: model.recordingURL)
+                    }
                 }
                 Button("翻转") { camera.switchCamera() }
                     .frame(maxWidth: .infinity)
@@ -275,7 +298,7 @@ struct ProcessingView: View {
             Text("正在生成成品").font(.title2.bold())
             ProgressView(value: Double(progress))
             Text("\(stage)  \(Int(progress * 100))%")
-            Text("请保持在本页面，不要锁屏").foregroundStyle(.secondary)
+            Text("请保持在本页面，不要锁屏、不要切到别的 App\n长视频需要几分钟").multilineTextAlignment(.center).foregroundStyle(.secondary)
         }
         .padding(32)
     }
