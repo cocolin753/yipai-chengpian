@@ -13,6 +13,10 @@ import com.yipai.app.Pipeline
 import com.yipai.app.PipelineResult
 import com.yipai.app.PrompterSettings
 import com.yipai.app.SettingsStore
+import com.yipai.app.broll.BrollItem
+import com.yipai.app.broll.BrollStore
+import com.yipai.app.core.BrollMark
+import com.yipai.app.core.BrollPlanner
 import com.yipai.app.core.EditSettings
 import com.yipai.app.llm.LlmConfig
 import com.yipai.app.render.CaptionPainter
@@ -27,6 +31,7 @@ sealed interface Screen {
     data object Record : Screen
     data object Settings : Screen
     data object Prompter : Screen
+    data object Broll : Screen
     data class Processing(val stage: String, val progress: Float) : Screen
     data class Done(val result: PipelineResult) : Screen
     data class Failed(val message: String, val input: File) : Screen
@@ -34,6 +39,91 @@ sealed interface Screen {
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val store = SettingsStore(app)
+    private val brollStore = BrollStore(app)
+
+    /** 配图素材（按使用顺序） */
+    var brollItems by mutableStateOf(brollStore.loadItems())
+        private set
+    /** 没按插图按钮时，让 AI 按配图说明自动决定插在哪 */
+    var autoBroll by mutableStateOf(brollStore.autoBroll)
+        private set
+    /** 本次录像里按住插图按钮记下的插图（原视频时间）；重试时继续用 */
+    var brollMarks by mutableStateOf(brollStore.loadMarks())
+        private set
+    /** 正在按住插图按钮：(素材 id, 开始时间) */
+    private var openMark: Pair<String, Double>? = null
+    var brollImporting by mutableStateOf(false)
+        private set
+
+    fun brollFile(item: BrollItem): File = brollStore.file(item)
+
+    private fun setBroll(items: List<BrollItem>) {
+        brollItems = items
+        brollStore.saveItems(items)
+    }
+
+    fun updateAutoBroll(v: Boolean) {
+        autoBroll = v
+        brollStore.autoBroll = v
+    }
+
+    fun updateBrollCaption(id: String, caption: String) =
+        setBroll(brollItems.map { if (it.id == id) it.copy(caption = caption) else it })
+
+    fun moveBroll(index: Int, delta: Int) {
+        val to = index + delta
+        if (index !in brollItems.indices || to !in brollItems.indices) return
+        setBroll(brollItems.toMutableList().apply { add(to, removeAt(index)) })
+    }
+
+    fun deleteBroll(item: BrollItem) {
+        brollStore.delete(item)
+        setBroll(brollItems - item)
+    }
+
+    fun clearBroll() {
+        brollItems.forEach(brollStore::delete)
+        setBroll(emptyList())
+    }
+
+    fun addBroll(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            brollImporting = true
+            val added = withContext(Dispatchers.IO) { uris.map { brollStore.import(it) } }
+            brollImporting = false
+            setBroll(brollItems + added.filterNotNull())
+            val failed = added.count { it == null }
+            if (failed > 0) message = "有 $failed 个文件导入失败"
+        }
+    }
+
+    /** 下一个要插的素材（按顺序，每个用一次） */
+    val nextBrollIndex: Int get() = brollMarks.size
+    val nextBrollItem: BrollItem? get() = brollItems.getOrNull(nextBrollIndex)
+
+    fun recordingStarted() {
+        openMark = null
+        brollMarks = emptyList()
+        brollStore.saveMarks(brollMarks)
+    }
+
+    /** 按下插图按钮；[t] 为录像时间（秒） */
+    fun brollPressed(t: Double) {
+        val item = nextBrollItem ?: return
+        if (openMark == null) openMark = item.id to t
+    }
+
+    /** 松开插图按钮（或录制结束时还按着） */
+    fun brollReleased(t: Double) {
+        val (id, start) = openMark ?: return
+        openMark = null
+        // 太短的按一下也给足 1 秒，免得一闪而过
+        brollMarks = brollMarks + BrollMark(id, start, maxOf(t, start + BrollPlanner.MIN_PRESS_SECONDS))
+        brollStore.saveMarks(brollMarks)
+    }
+
+    fun openBroll() { screen = Screen.Broll }
 
     var screen by mutableStateOf<Screen>(Screen.Record)
         private set
@@ -156,7 +246,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         screen = Screen.Processing("准备中", 0f)
         viewModelScope.launch {
             screen = try {
-                val result = Pipeline(getApplication()).run(input, title, s, llmConfig, script) { stage, p ->
+                val broll = Pipeline.BrollInput(brollItems, brollMarks, autoBroll, brollStore::file)
+                val result = Pipeline(getApplication()).run(input, title, s, llmConfig, script, broll) { stage, p ->
                     screen = Screen.Processing(stage, p)
                 }
                 Screen.Done(result)

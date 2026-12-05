@@ -39,9 +39,19 @@ class VideoRenderer(private val context: Context) {
         title: TitleSpec,
         frameWidth: Int,
         frameHeight: Int,
+        inserts: List<RenderInsert> = emptyList(),
         onProgress: (Float) -> Unit,
     ) = withContext(Dispatchers.Main) {
-        val composition = buildComposition(input, plan, title, frameWidth, frameHeight)
+        val overlay = CaptionOverlay(frameWidth, frameHeight, title, plan.subtitles, inserts)
+        val composition = buildComposition(input, plan, overlay)
+        try {
+            export(composition, output, onProgress)
+        } finally {
+            overlay.releaseInserts()
+        }
+    }
+
+    private suspend fun export(composition: Composition, output: File, onProgress: (Float) -> Unit) =
         suspendCancellableCoroutine { cont ->
             val handler = Handler(Looper.getMainLooper())
             val transformer = Transformer.Builder(context)
@@ -72,9 +82,8 @@ class VideoRenderer(private val context: Context) {
             handler.post(poll)
             cont.invokeOnCancellation { handler.post { transformer.cancel() } }
         }
-    }
 
-    private fun buildComposition(input: File, plan: EditPlan, title: TitleSpec, w: Int, h: Int): Composition {
+    private fun buildComposition(input: File, plan: EditPlan, captions: CaptionOverlay): Composition {
         val uri = Uri.fromFile(input)
         val speed = plan.speed.toFloat()
         val items = plan.keep.map { r ->
@@ -92,7 +101,7 @@ class VideoRenderer(private val context: Context) {
             }.build()
         }
         val sequence = EditedMediaItemSequence.Builder(items).build()
-        val overlay = OverlayEffect(listOf(CaptionOverlay(w, h, title, plan.subtitles)))
+        val overlay = OverlayEffect(listOf(captions))
         return Composition.Builder(sequence)
             .setEffects(Effects(emptyList(), listOf(overlay)))
             .build()

@@ -68,6 +68,7 @@ private fun App(vm: AppViewModel = viewModel()) {
         Screen.Record -> if (hasPermission) RecordScreen(vm) else PermissionScreen { request.launch(PERMISSIONS) }
         Screen.Settings -> SettingsScreen(vm)
         Screen.Prompter -> PrompterScreen(vm)
+        Screen.Broll -> BrollScreen(vm)
         is Screen.Processing -> ProcessingScreen(screen)
         is Screen.Done -> DoneScreen(screen, vm, onBack = vm::backToRecord)
         is Screen.Failed -> FailedScreen(screen, onRetry = { vm.process(screen.input) }, onBack = vm::backToRecord)

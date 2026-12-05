@@ -7,6 +7,10 @@ import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
 import com.yipai.app.asr.AudioDecoder
+import com.yipai.app.broll.BrollItem
+import com.yipai.app.core.BrollMark
+import com.yipai.app.core.BrollPlanner
+import com.yipai.app.render.RenderInsert
 import com.yipai.app.asr.SpeechRecognizer
 import com.yipai.app.core.CutPlanner
 import com.yipai.app.core.EditPlan
@@ -50,6 +54,7 @@ class Pipeline(private val context: Context) {
         llm: LlmConfig,
         /** 提词稿；为空则不按提词稿校对 */
         script: String,
+        broll: BrollInput = BrollInput(emptyList(), emptyList(), false, { File("") }),
         onProgress: (stage: String, progress: Float) -> Unit,
     ): PipelineResult = withContext(Dispatchers.Default) {
         val info = probe(input)
@@ -85,14 +90,29 @@ class Pipeline(private val context: Context) {
             keywords = r.keywords
             notes += r.notes
         }
-        val note = notes.joinToString("\n")
-
         val plan = CutPlanner.plan(utterances, info.duration, settings)
+
+        // 按过插图按钮就按按钮来；否则（开了 AI 配图、有写说明的素材、配了大模型）让 AI 决定
+        val captioned = broll.items.filter { it.caption.isNotBlank() }
+        val useAI = broll.marks.isEmpty() && broll.auto && llm.enabled && captioned.isNotEmpty() && utterances.isNotEmpty()
+        var marks = broll.marks
+        if (useAI) {
+            onProgress("AI 配图", 0.48f)
+            marks = runCatching {
+                val sentences = utterances.map { if (it.tokens.isEmpty()) "" else TranscriptAligner.lineText(it) }
+                val picks = withContext(Dispatchers.IO) { DeepSeek.matchBroll(llm, captioned.map { it.caption }, sentences) }
+                BrollPlanner.aiMarks(picks, captioned.map { it.id }, utterances)
+            }.getOrElse { notes += "AI 配图失败：${it.message}"; emptyList() }
+        }
+        val inserts = renderInserts(marks, broll, plan)
+        if (broll.marks.isNotEmpty()) notes += "配图：按插图按钮插入 ${inserts.size} 处"
+        else if (useAI) notes += "配图：AI 插入 ${inserts.size} 处"
+        val note = notes.joinToString("\n")
 
         onProgress("生成视频", 0.5f)
         val output = File(context.cacheDir, "out_${System.currentTimeMillis()}.mp4")
         try {
-            VideoRenderer(context).render(input, output, plan, title, info.width, info.height) {
+            VideoRenderer(context).render(input, output, plan, title, info.width, info.height, inserts) {
                 onProgress("生成视频", 0.5f + it * 0.45f)
             }
             onProgress("保存到相册", 0.97f)
@@ -100,6 +120,43 @@ class Pipeline(private val context: Context) {
             PipelineResult(uri, info.duration, plan, summary, keywords, note)
         } finally {
             output.delete()
+        }
+    }
+
+    /** 配图素材、拍摄时按插图按钮记下的插图（原视频时间）、没按按钮时是否让 AI 决定 */
+    class BrollInput(
+        val items: List<BrollItem>,
+        val marks: List<BrollMark>,
+        val auto: Boolean,
+        val fileOf: (BrollItem) -> File,
+    )
+
+    /** 换算到成品时间；视频素材比插图时间短时放完就回到人像 */
+    private fun renderInserts(marks: List<BrollMark>, broll: BrollInput, plan: EditPlan): List<RenderInsert> {
+        val byId = broll.items.associateBy { it.id }
+        val spans = BrollPlanner.toOutput(marks, plan) { id -> byId[id]?.let { broll.fileOf(it).exists() } == true }
+        return spans.mapNotNull { span ->
+            val item = byId[span.itemId] ?: return@mapNotNull null
+            val file = broll.fileOf(item)
+            var end = span.end
+            if (item.isVideo) {
+                val dur = videoDuration(file) ?: return@mapNotNull null
+                end = minOf(end, span.start + dur)
+            }
+            if (end - span.start < BrollPlanner.MIN_OUTPUT_SECONDS) null
+            else RenderInsert(file, item.isVideo, span.start, end)
+        }
+    }
+
+    private fun videoDuration(file: File): Double? {
+        val r = MediaMetadataRetriever()
+        return try {
+            r.setDataSource(file.path)
+            r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()?.let { it / 1000.0 }
+        } catch (e: Exception) {
+            null
+        } finally {
+            r.release()
         }
     }
 

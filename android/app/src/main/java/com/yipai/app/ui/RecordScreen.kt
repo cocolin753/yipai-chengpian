@@ -2,6 +2,7 @@ package com.yipai.app.ui
 
 import android.annotation.SuppressLint
 import android.graphics.BitmapFactory
+import android.os.SystemClock
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -41,6 +42,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.OutlinedTextField
@@ -89,6 +91,10 @@ fun RecordScreen(vm: AppViewModel) {
     var useFront by remember { mutableStateOf(false) }
     var recording by remember { mutableStateOf<Recording?>(null) }
     var elapsedMs by remember { mutableLongStateOf(0L) }
+    // 录像开始的时刻（elapsedRealtime），用来把按插图按钮的时刻换算成录像时间
+    var recordStartMs by remember { mutableLongStateOf(0L) }
+    fun recordingTime(): Double =
+        if (recordStartMs > 0) (SystemClock.elapsedRealtime() - recordStartMs) / 1000.0 else elapsedMs / 1000.0
     var camera by remember { mutableStateOf<Camera?>(null) }
     val lux by rememberAmbientLux()
     val isDark = !lux.isNaN() && lux < DARK_LUX
@@ -126,13 +132,19 @@ fun RecordScreen(vm: AppViewModel) {
         autoLightForTake = isDark
         val file = vm.newRecordingFile()
         elapsedMs = 0
+        recordStartMs = 0
+        vm.recordingStarted()
         recording = recorder
             .prepareRecording(context, FileOutputOptions.Builder(file).setDurationLimitMillis(MAX_DURATION_MS).build())
             .withAudioEnabled()
             .start(ContextCompat.getMainExecutor(context)) { event ->
                 when (event) {
+                    is VideoRecordEvent.Start -> recordStartMs = SystemClock.elapsedRealtime()
                     is VideoRecordEvent.Status -> elapsedMs = event.recordingStats.recordedDurationNanos / 1_000_000
                     is VideoRecordEvent.Finalize -> {
+                        // 录制结束时还按着插图按钮：插到结尾
+                        vm.brollReleased(elapsedMs / 1000.0)
+                        recordStartMs = 0
                         recording = null
                         val ok = !event.hasError() || event.error == VideoRecordEvent.Finalize.ERROR_DURATION_LIMIT_REACHED
                         when {
@@ -254,9 +266,36 @@ fun RecordScreen(vm: AppViewModel) {
                         TextButton(onClick = { pickImage.launch("image/png") }) { Text("用图片") }
                     }
                 }
-                Spacer(Modifier.height(12.dp))
+                Row(
+                    Modifier.fillMaxWidth().clickable(onClick = vm::openBroll).padding(vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        if (vm.brollItems.isEmpty()) "配图：未添加（拍摄时可按顺序插入图片/视频）"
+                        else "配图：${vm.brollItems.size} 个，拍摄时按住「插图」插入",
+                        color = Color.White, fontSize = 13.sp, modifier = Modifier.weight(1f),
+                    )
+                    Text("管理 ›", color = Color.Gray, fontSize = 13.sp)
+                }
+                Spacer(Modifier.height(4.dp))
             }
-            Row(
+            if (isRecording && vm.brollItems.isNotEmpty()) {
+                // 录制中：录制按钮 + 插图大按钮（占掉录制时不能用的那几个按钮的位置，操作区不变高，不挡提词器和字幕）
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    RecordButton(true) { recording?.stop() }
+                    Spacer(Modifier.width(14.dp))
+                    val next = vm.nextBrollItem
+                    BrollButton(
+                        next = next,
+                        nextFile = next?.let(vm::brollFile),
+                        index = vm.nextBrollIndex,
+                        total = vm.brollItems.size,
+                        onPress = { vm.brollPressed(recordingTime()) },
+                        onRelease = { vm.brollReleased(recordingTime()) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            } else Row(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically,

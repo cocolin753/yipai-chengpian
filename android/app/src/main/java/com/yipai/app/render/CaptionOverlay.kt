@@ -23,15 +23,18 @@ import com.yipai.app.core.TitleMotion
 data class TitleSpec(val text: String, val subText: String, val imagePath: String?)
 
 /**
- * 画面叠加层：标题全程显示（前 5 秒在正中，之后移到顶部，见 [TitleMotion]）+ 当前字幕。
- * 使用与视频画面等大的透明位图，标题和字幕画在同一张图上。
+ * 画面叠加层：配图（插图时全屏盖住人像）+ 标题全程显示（前 5 秒在正中，之后移到顶部，见 [TitleMotion]）+ 当前字幕。
+ * 使用与视频画面等大的位图，配图、标题和字幕画在同一张图上；没有插图时背景透明。
  */
 class CaptionOverlay(
     width: Int,
     height: Int,
     title: TitleSpec,
     private val lines: List<SubtitleLine>,
+    inserts: List<RenderInsert> = emptyList(),
 ) : BitmapOverlay() {
+    private val frames = if (inserts.isEmpty()) null else InsertFrames(inserts, width, height)
+    private var currentInsert: String? = null
     private val painter = CaptionPainter(width, height, title)
     // 两张位图轮换使用：BitmapOverlay 只在位图对象变化时重新上传纹理
     private val buffers = arrayOf(painter.newBitmap(), painter.newBitmap())
@@ -44,14 +47,21 @@ class CaptionOverlay(
         val t = presentationTimeUs / 1_000_000.0
         val idx = lineAt(t)
         val top = painter.titleTopAt(t)
-        // 只有字幕换行或标题移动时才重画
-        if (idx != currentLine || top != currentTop) {
+        val frame = frames?.frameAt(t)
+        // 只有字幕换行、标题移动或配图换帧时才重画
+        if (idx != currentLine || top != currentTop || frame?.key != currentInsert) {
             currentLine = idx
             currentTop = top
+            currentInsert = frame?.key
             bufferIndex = 1 - bufferIndex
-            current = buffers[bufferIndex].also { painter.draw(it, if (idx < 0) null else lines[idx].text, top) }
+            current = buffers[bufferIndex].also { painter.draw(it, if (idx < 0) null else lines[idx].text, top, frame?.bitmap) }
         }
         return current
+    }
+
+    /** 导出结束后释放配图解码器 */
+    fun releaseInserts() {
+        frames?.release()
     }
 
     private fun lineAt(t: Double): Int {
@@ -115,9 +125,20 @@ class CaptionPainter(private val width: Int, private val height: Int, private va
         return TitleMotion.top(t, (height - titleHeight) / 2.0, height * TITLE_TOP.toDouble()).toInt()
     }
 
-    fun draw(bitmap: Bitmap, subtitle: String?, titleTop: Int) {
-        bitmap.eraseColor(Color.TRANSPARENT)
+    private val fillPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+
+    /** [background] 不为空时先把它等比铺满整个画面（居中裁切），盖住人像 */
+    fun draw(bitmap: Bitmap, subtitle: String?, titleTop: Int, background: Bitmap? = null) {
+        bitmap.eraseColor(if (background == null) Color.TRANSPARENT else Color.BLACK)
         val canvas = Canvas(bitmap)
+        if (background != null) {
+            val s = maxOf(width.toFloat() / background.width, height.toFloat() / background.height)
+            val w = background.width * s
+            val h = background.height * s
+            val left = (width - w) / 2
+            val top = (height - h) / 2
+            canvas.drawBitmap(background, null, RectF(left, top, left + w, top + h), fillPaint)
+        }
         titleArt?.let { canvas.drawBitmap(it, 0f, (titleTop - titlePad).toFloat(), null) }
         if (!subtitle.isNullOrEmpty()) drawSubtitle(canvas, subtitle)
     }
